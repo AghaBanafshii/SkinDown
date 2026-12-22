@@ -1,4 +1,4 @@
-name: Grab NameMC Tag Skins
+name: Grab Tag Skins
 
 on:
   push:
@@ -27,82 +27,117 @@ jobs:
       - name: Fetch tag skins
         run: |
           python3 << 'EOF'
-          import re, time
+          import re, time, base64, json
           from pathlib import Path
           from bs4 import BeautifulSoup
           import cloudscraper
+          import requests
 
           tag = Path("tag.txt").read_text(encoding="utf-8").strip()
           if not tag:
               raise SystemExit("tag.txt خالی است")
 
+          # ---------- تلاش ۱: NameMC ----------
+          print(f"🔍 تلاش NameMC برای تگ: {tag}")
           scraper = cloudscraper.create_scraper(
               browser={"browser": "chrome", "platform": "windows", "mobile": False}
           )
 
           url = f"https://namemc.com/skins?q={tag}"
-          print(f"URL: {url}")
-          r = scraper.get(url, timeout=60)
-          print(f"Status: {r.status_code}")
-
-          if r.status_code != 200:
-              Path("debug.html").write_text(r.text, encoding="utf-8")
-              raise SystemExit(f"NameMC پاسخ {r.status_code} داد")
-
-          soup = BeautifulSoup(r.text, "html.parser")
+          try:
+              r = scraper.get(url, timeout=60)
+              print(f"Status: {r.status_code}")
+          except Exception as e:
+              print(f"⚠️ NameMC خطا: {e}")
+              r = None
 
           skin_links = []
-          for a in soup.find_all("a", href=True):
-              href = a["href"]
-              if href.startswith("/skin/") and href not in skin_links:
-                  skin_links.append(href)
-              if len(skin_links) >= 10:
-                  break
+          if r and r.status_code == 200:
+              soup = BeautifulSoup(r.text, "html.parser")
+              for a in soup.find_all("a", href=True):
+                  href = a["href"]
+                  if href.startswith("/skin/") and href not in skin_links:
+                      skin_links.append(href)
+                  if len(skin_links) >= 10:
+                      break
+              print(f"لینک‌های پیدا شده: {len(skin_links)}")
 
-          print(f"لینک‌های پیدا شده: {len(skin_links)}")
-          if not skin_links:
-              Path("debug.html").write_text(r.text, encoding="utf-8")
-              raise SystemExit("هیچ لینک اسکینی پیدا نشد — debug.html ذخیره شد")
+          if skin_links:
+              # NameMC کار کرد → دانلود از texture.namemc.com
+              print("✅ NameMC جواب داد")
+              out_dir = Path("skins")
+              out_dir.mkdir(exist_ok=True)
 
-          out_dir = Path("skins")
-          out_dir.mkdir(exist_ok=True)
+              for i, link in enumerate(skin_links):
+                  skin_page = f"https://namemc.com{link}"
+                  print(f"[{i+1}/10] {skin_page}")
+                  time.sleep(2)
+                  try:
+                      sr = scraper.get(skin_page, timeout=60)
+                      if sr.status_code != 200:
+                          print(f"  ❌ صفحه {sr.status_code}")
+                          continue
 
-          for i, link in enumerate(skin_links):
-              skin_page = f"https://namemc.com{link}"
-              print(f"[{i+1}/10] {skin_page}")
-              time.sleep(2)
+                      ssoup = BeautifulSoup(sr.text, "html.parser")
+                      canvas = ssoup.find("canvas", {"class": re.compile("skin-3d")})
+                      if not canvas:
+                          print("  ❌ canvas پیدا نشد")
+                          continue
 
+                      skin_hash = canvas.get("data-skin-hash", "")
+                      if not skin_hash:
+                          print("  ❌ skin-hash خالی")
+                          continue
+
+                      texture_url = f"https://texture.namemc.com/{skin_hash[:2]}/{skin_hash[2:4]}/{skin_hash}.png"
+                      print(f"  ⬇ {texture_url}")
+                      tr = scraper.get(texture_url, timeout=60)
+                      if tr.status_code == 200:
+                          dest = out_dir / f"{tag}_{i+1}_{skin_hash}.png"
+                          dest.write_bytes(tr.content)
+                          print(f"  ✅ {dest.name} ({len(tr.content)} bytes)")
+                      else:
+                          print(f"  ❌ texture {tr.status_code}")
+                  except Exception as e:
+                      print(f"  ⚠️ {e}")
+              print("✅ تمام شد (NameMC)")
+          else:
+              # ---------- تلاش ۲: fallback به Mojang ----------
+              print("⚠️ NameMC جواب نداد → تلاش Mojang")
+              # تگ رو به عنوان username در نظر می‌گیریم (احتمالاً کار نمی‌کنه)
+              headers = {"User-Agent": "SkinGrabber/1.0"}
               try:
-                  sr = scraper.get(skin_page, timeout=60)
-                  if sr.status_code != 200:
-                      print(f"  ❌ صفحه {sr.status_code}")
-                      continue
+                  r1 = requests.get(
+                      f"https://api.minecraftservices.com/minecraft/profile/lookup/name/{tag}",
+                      headers=headers, timeout=30
+                  )
+                  if r1.status_code != 200:
+                      raise SystemExit(f"❌ نه NameMC کار کرد نه Mojang ({r1.status_code})")
 
-                  ssoup = BeautifulSoup(sr.text, "html.parser")
-                  canvas = ssoup.find("canvas", {"class": re.compile("skin-3d")})
-                  if not canvas:
-                      print("  ❌ canvas پیدا نشد")
-                      continue
+                  uuid = r1.json()["id"]
+                  r2 = requests.get(
+                      f"https://sessionserver.mojang.com/session/minecraft/profile/{uuid}",
+                      headers=headers, timeout=30
+                  )
+                  data = r2.json()
+                  skin_url = None
+                  for prop in data.get("properties", []):
+                      if prop["name"] == "textures":
+                          textures = json.loads(base64.b64decode(prop["value"]))
+                          skin_url = textures["textures"]["SKIN"]["url"]
+                          break
+                  if not skin_url:
+                      raise SystemExit("اسکین پیدا نشد")
 
-                  skin_hash = canvas.get("data-skin-hash", "")
-                  if not skin_hash:
-                      print("  ❌ skin-hash خالی")
-                      continue
-
-                  texture_url = f"https://texture.namemc.com/{skin_hash[:2]}/{skin_hash[2:4]}/{skin_hash}.png"
-                  print(f"  ⬇ {texture_url}")
-                  tr = scraper.get(texture_url, timeout=60)
-                  if tr.status_code == 200:
-                      dest = out_dir / f"{tag}_{i+1}_{skin_hash}.png"
-                      dest.write_bytes(tr.content)
-                      print(f"  ✅ {dest.name} ({len(tr.content)} bytes)")
-                  else:
-                      print(f"  ❌ texture {tr.status_code}")
-
+                  out_dir = Path("skins")
+                  out_dir.mkdir(exist_ok=True)
+                  dest = out_dir / f"{tag}.png"
+                  dest.write_bytes(requests.get(skin_url, headers=headers).content)
+                  print(f"✅ {dest}")
+              except SystemExit:
+                  raise
               except Exception as e:
-                  print(f"  ⚠️ {e}")
-
-          print("✅ تمام شد")
+                  raise SystemExit(f"❌ همه‌ی روش‌ها شکست خوردن: {e}")
           EOF
 
       - name: Commit skins
