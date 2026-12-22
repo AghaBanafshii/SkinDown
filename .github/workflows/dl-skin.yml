@@ -1,0 +1,81 @@
+name: Grab Minecraft Skin
+
+on:
+  push:
+    paths:
+      - 'user.txt'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  grab:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Fetch skin
+        run: |
+          python3 << 'EOF'
+          import json, urllib.request, urllib.parse, base64
+          from pathlib import Path
+
+          username = Path("user.txt").read_text(encoding="utf-8").strip()
+          if not username:
+              raise SystemExit("user.txt خالی است")
+
+          headers = {"User-Agent": "SkinGrabber/1.0"}
+
+          # مرحله ۱: نام کاربری → UUID
+          url1 = f"https://api.minecraftservices.com/minecraft/profile/lookup/name/{urllib.parse.quote(username)}"
+          req1 = urllib.request.Request(url1, headers=headers)
+          with urllib.request.urlopen(req1, timeout=30) as r:
+              data1 = json.loads(r.read())
+          uuid = data1["id"]
+          print(f"UUID: {uuid}")
+
+          # مرحله ۲: UUID → پروفایل (شامل بافت اسکین)
+          url2 = f"https://sessionserver.mojang.com/session/minecraft/profile/{uuid}"
+          req2 = urllib.request.Request(url2, headers=headers)
+          with urllib.request.urlopen(req2, timeout=30) as r:
+              data2 = json.loads(r.read())
+
+          # مرحله ۳: دیکد Base64 → استخراج URL اسکین
+          skin_url = None
+          for prop in data2.get("properties", []):
+              if prop["name"] == "textures":
+                  decoded = base64.b64decode(prop["value"]).decode("utf-8")
+                  textures = json.loads(decoded).get("textures", {})
+                  skin = textures.get("SKIN", {})
+                  skin_url = skin.get("url")
+                  break
+
+          if not skin_url:
+              raise SystemExit(f"اسکین پیدا نشد برای {username}")
+
+          print(f"Skin URL: {skin_url}")
+
+          # مرحله ۴: دانلود PNG
+          out = Path("skins") / f"{username}.png"
+          out.parent.mkdir(parents=True, exist_ok=True)
+          req3 = urllib.request.Request(skin_url, headers=headers)
+          with urllib.request.urlopen(req3, timeout=60) as r:
+              out.write_bytes(r.read())
+
+          print(f"✅ ذخیره شد: {out}")
+          EOF
+
+      - name: Commit skin
+        uses: stefanzweifel/git-auto-commit-action@v5
+        with:
+          commit_message: "🎨 اسکین {username} دانلود شد"
+          file_pattern: "skins/*.png"
+          commit_user_name: "SkinGrabberBot"
+          commit_user_email: "SkinGrabberBot@users.noreply.github.com"
